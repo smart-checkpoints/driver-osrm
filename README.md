@@ -39,7 +39,7 @@ immediately sends what it is and what it can do:
   "protocolVersion": 2,
   "role": "distance",
   "driverName": "osrm",
-  "capabilities": { "geometry": true, "endpointOffsets": true }
+  "capabilities": { "geometry": true, "endpointOffsets": true, "directional": true }
 }
 ```
 
@@ -281,6 +281,26 @@ throttles it rather than firing it all at the public demo server at once.
 Three attempts of `REQUEST_TIMEOUT_MS` plus backoff plus queue time needs to
 stay under the server's 30s budget, which holds comfortably at the defaults.
 
+**Each edge is measured on its own side of the road.** OSRM is asked with
+the edge's heading (`bearings`, the compass heading from one checkpoint to the
+other, ±60°), so both checkpoints are taken on road running the way the edge
+runs. On a divided road that is the carriageway the car is actually on.
+Without it, a westbound edge between two cameras placed on the eastbound side
+started eastbound and came back through a U-turn: 2,700 m on the Corniche for
+a 494 m drive, which turns a 49 km/h car into a 270 km/h violation. If OSRM
+finds no road that way at a checkpoint (`NoSegment`), or the heading pulls a
+checkpoint more than 40 m onto another road (a one-way street leading away
+from the other camera), the edge is measured without a heading, exactly as
+before. `directional: true` in the auth tells the server, which re-measures
+once every edge measured the old way. Measured on 2026-11-28:
+
+| Edge | Before | Now |
+|---|---|---|
+| Corniche, Bibliotheca → west (westbound) | 2,700 m | 494 m |
+| Corniche, El Shatby → Bibliotheca (westbound) | 2,252 m | 948 m |
+| Abu Qir Street, westbound | 2,100 m | 686 m |
+| Fouad Street against its one-way direction | 1,288 m | 1,288 m (heading not used) |
+
 **Distances are raw.** The number sent is `routes[0].distance` from OSRM,
 unrounded and unmodified. The geometry is `routes[0].geometry` at
 `overview=simplified`, which comes back in the same HTTP call: geometry costs a
@@ -291,10 +311,12 @@ larger response and no extra request.
 One line per request, on stdout:
 
 ```
-[2026-08-28T15:52:44.537Z] INFO  smart-checkpoints-driver-osrm/1.0.0 request=3b704795-... edge=0->1 from=30.044400,31.235700 to=30.045900,31.224300 distance=1767.5m osrm_attempts=1 geometry=42pts elapsed=344ms
+[2026-08-28T15:52:44.537Z] INFO  smart-checkpoints-driver-osrm/1.0.0 request=3b704795-... edge=0->1 from=30.044400,31.235700 to=30.045900,31.224300 distance=1767.5m osrm_attempts=1 heading=281deg geometry=42pts elapsed=344ms
 ```
 
-Coordinates are printed `lat,lng`. Failures go to stderr with the same
+Coordinates are printed `lat,lng`. `heading=none` means the edge was measured
+without a heading (the checkpoints are under 30 m apart, or the heading found
+no road at one of them). Failures go to stderr with the same
 `request=` and `edge=` fields, the protocol code the server was told, and the
 reason OSRM gave.
 

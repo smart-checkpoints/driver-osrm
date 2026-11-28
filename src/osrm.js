@@ -30,6 +30,40 @@ function sleep(ms) {
 }
 
 /**
+ * How far either side of the heading a road may point and still be one a
+ * checkpoint snaps to. Measured on real Alexandria pairs on 2026-11-28: 60
+ * puts every reverse edge on a divided road on its own carriageway (Abu Qir
+ * 2,100 m -> 686 m, the Corniche 2,252 m -> 948 m, each matching its forward
+ * edge). 90 let a checkpoint snap onto a side street 21 m away (1,272 m), and
+ * 45 starts missing the road where it curves.
+ */
+const BEARING_RANGE_DEG = 60;
+
+/**
+ * A heading can pull a checkpoint onto a different road: on a one-way street
+ * leading away from the other camera, no part of the street points the right
+ * way. A snap this much further from the checkpoint than OSRM's own nearest
+ * road means that happened, and the answer without a heading is used.
+ */
+const SNAP_JUMP_M = 40;
+const SNAP_MARGIN_M = 15;
+
+/** Closer than this, the heading between two checkpoints is noise. */
+const MIN_BEARING_DISTANCE_M = 30;
+
+/**
+ * The compass heading from one point to another, whole degrees, 0 = north.
+ * Null when the points are too close for a heading to mean anything.
+ */
+function headingDegrees(from, to) {
+  const k = Math.cos((from.lat * Math.PI) / 180);
+  const dx = (to.lng - from.lng) * k * 111320;
+  const dy = (to.lat - from.lat) * 110540;
+  if (Math.hypot(dx, dy) < MIN_BEARING_DISTANCE_M) return null;
+  return Math.round(((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360);
+}
+
+/**
  * OSRM takes coordinates as lon,lat -- the opposite of how they are spoken.
  *
  * `overview=simplified` with `geometries=geojson` returns the route shape in
@@ -38,12 +72,20 @@ function sleep(ms) {
  * `simplified`, not `full`, because there is one of these per edge and full
  * polylines get large quickly.
  */
-function buildRouteUrl(baseUrl, from, to) {
+function buildRouteUrl(baseUrl, from, to, { heading = null } = {}) {
   const coordinates = `${from.lng},${from.lat};${to.lng},${to.lat}`;
+  // Both checkpoints snap to road running the way the edge runs: on a divided
+  // road, the carriageway a car going from one to the other is on. Without
+  // this, a westbound edge between two cameras placed on the eastbound side
+  // starts eastbound and routes through a U-turn: on the Corniche, 2,700 m
+  // for a 494 m drive, which turns a 49 km/h car into a 270 km/h violation.
+  const bearings =
+    heading === null ? "" : `&bearings=${heading},${BEARING_RANGE_DEG};${heading},${BEARING_RANGE_DEG}`;
   return (
     `${baseUrl}/route/v1/driving/${coordinates}` +
     "?overview=simplified&geometries=geojson" +
-    "&alternatives=false&steps=false&annotations=false"
+    "&alternatives=false&steps=false&annotations=false" +
+    bearings
   );
 }
 
@@ -173,16 +215,8 @@ async function requestRoute(url, timeoutMs) {
   };
 }
 
-/**
- * The driving route between two GPS points, exactly as OSRM reports it:
- * `{ distance, path, endpointOffsets, attempts }`, distance in metres.
- *
- * Retries network errors, 5xx and rate limits only; a considered "no route"
- * answer is raised to the caller and never substituted with an estimate.
- */
-async function routeDistanceMeters(from, to, { baseUrl, timeoutMs }) {
-  const url = buildRouteUrl(baseUrl, from, to);
-
+/** One URL, with the contract's retries on network errors, 5xx and rate limits. */
+async function routeWithRetries(url, timeoutMs) {
   for (let attempt = 1; ; attempt++) {
     try {
       const route = await requestRoute(url, timeoutMs);
@@ -196,9 +230,54 @@ async function routeDistanceMeters(from, to, { baseUrl, timeoutMs }) {
   }
 }
 
+/**
+ * The driving route between two GPS points, exactly as OSRM reports it:
+ * `{ distance, path, endpointOffsets, attempts, directional }`, distance in
+ * metres.
+ *
+ * Asked with the edge's heading first, so each checkpoint is taken on the
+ * side of the road the edge runs along (`directional: true`). If OSRM finds
+ * no road that way at a checkpoint - a one-way street leading away from the
+ * other camera, say - it is asked again without a heading, and the answer is
+ * exactly what this driver returned before headings existed
+ * (`directional: false`).
+ *
+ * Retries network errors, 5xx and rate limits only; a considered "no route"
+ * answer is raised to the caller and never substituted with an estimate.
+ */
+async function routeDistanceMeters(from, to, { baseUrl, timeoutMs }) {
+  const plain = async () => ({
+    ...(await routeWithRetries(buildRouteUrl(baseUrl, from, to), timeoutMs)),
+    directional: false,
+    heading: null,
+  });
+  const heading = headingDegrees(from, to);
+  if (heading === null) return plain();
+
+  let route;
+  try {
+    route = { ...(await routeWithRetries(buildRouteUrl(baseUrl, from, to, { heading }), timeoutMs)), directional: true, heading };
+  } catch (err) {
+    const refused = err instanceof OsrmError && !err.retryable && NO_ROUTE_CODES.has(err.code);
+    if (!refused) throw err;
+    return plain();
+  }
+
+  // Did the heading pull a checkpoint onto another road? Only then is a
+  // second request made, and the nearer snap wins.
+  const farthest = (r) => (r.endpointOffsets ? Math.max(...r.endpointOffsets) : 0);
+  if (farthest(route) > SNAP_JUMP_M) {
+    const fallback = await plain();
+    if (farthest(fallback) + SNAP_MARGIN_M < farthest(route)) return fallback;
+  }
+  return route;
+}
+
 module.exports = {
   routeDistanceMeters,
   buildRouteUrl,
+  headingDegrees,
+  BEARING_RANGE_DEG,
   protocolErrorCode,
   OsrmError,
   MAX_ATTEMPTS,

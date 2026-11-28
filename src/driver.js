@@ -26,7 +26,7 @@ const DRIVER_NAME = "osrm";
  * produce so the console knows what to expect, and a server that ignores the
  * whole field gets exactly the same answers.
  */
-const CAPABILITIES = { geometry: true, endpointOffsets: true };
+const CAPABILITIES = { geometry: true, endpointOffsets: true, directional: true };
 
 /** The server closes a socket with this when a newer driver takes its slot. */
 const CLOSE_REPLACED = 4001;
@@ -345,7 +345,7 @@ class Driver extends EventEmitter {
 
     await this.#limiter.acquire();
     try {
-      const { distance, path, endpointOffsets, attempts } =
+      const { distance, path, endpointOffsets, attempts, directional, heading } =
         await routeDistanceMeters(from, to, {
           baseUrl: this.#config.osrmBaseUrl,
           timeoutMs: this.#config.requestTimeoutMs,
@@ -374,6 +374,7 @@ class Driver extends EventEmitter {
         `request=${requestId} edge=${edge} ` +
           `from=${formatCoords(from)} to=${formatCoords(to)} ` +
           `distance=${distance}m osrm_attempts=${attempts} ` +
+          `heading=${directional ? `${heading}deg` : "none"} ` +
           `geometry=${path ? `${path.coordinates.length}pts` : "none"} ` +
           `elapsed=${Date.now() - startedAt}ms` +
           (delivered ? "" : " NOT-DELIVERED (connection dropped)"),
